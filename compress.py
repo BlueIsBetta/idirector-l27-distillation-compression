@@ -1,52 +1,77 @@
-"""Int8 quantization compression for the student model."""
-from student import Student
+"""Compression: int8 quantization, magnitude pruning, exact rollback.
+
+Quantized weights store one byte per weight plus a per-matrix scale.
+A snapshot captures the exact pre-compression weights and their hash;
+rollback restores them bit-for-bit and verifies the hash.
+"""
+import copy
+import hashlib
+import json
+
+CONFIG = {"title": "teacher student retention no-leakage compression rollback test", "quant_bits": 8, "prune_fraction": 0.3}
 
 
-def quantize(values):
-    max_abs = max((abs(v) for v in values), default=0.0)
-    scale = max_abs / 127.0 if max_abs else 1.0
-    ints = [max(-127, min(127, round(v / scale))) for v in values]
-    return ints, scale
+def weights_hash(weights):
+    blob = json.dumps(weights, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()
 
 
-def dequantize(ints, scale):
-    return [i * scale for i in ints]
+def quantize_int8(matrix):
+    """Return (int8 matrix, scale). Dequantize error <= scale / 2."""
+    peak = max((abs(v) for row in matrix for v in row), default=0.0)
+    scale = peak / 127.0 if peak > 0 else 1.0
+    q = [[max(-127, min(127, round(v / scale))) for v in row] for row in matrix]
+    return q, scale
 
 
-def _flatten(matrix):
-    return [v for row in matrix for v in row]
+def dequantize_int8(q, scale):
+    return [[v * scale for v in row] for row in q]
 
 
-def compress_model(student):
-    flat = _flatten(student.w1) + _flatten(student.w2)
-    ints, scale = quantize(flat)
-    biases = list(student.b1) + list(student.b2)
-    return {
-        "hidden": student.hidden,
-        "scale": scale,
-        "weights_int8": ints,
-        "biases": biases,
-        "original_bytes": student.size_bytes(),
-        "compressed_bytes": len(ints) + len(biases) * 8 + 16,
-    }
+def prune(matrix, fraction=0.3):
+    """Zero the smallest-magnitude `fraction` of weights. Returns (pruned, sparsity)."""
+    flat = sorted(abs(v) for row in matrix for v in row)
+    if not flat:
+        return [row[:] for row in matrix], 0.0
+    cutoff_index = min(len(flat) - 1, int(len(flat) * fraction))
+    threshold = flat[cutoff_index]
+    pruned = [[0.0 if abs(v) <= threshold else v for v in row] for row in matrix]
+    zeros = sum(1 for row in pruned for v in row if v == 0.0)
+    total = sum(len(row) for row in pruned)
+    return pruned, zeros / max(1, total)
 
 
-def decompress_model(packed):
-    hidden = packed["hidden"]
-    flat = dequantize(packed["weights_int8"], packed["scale"])
-    model = Student(hidden=hidden)
-    w1_size = 2 * hidden
-    w1_flat = flat[:w1_size]
-    w2_flat = flat[w1_size:w1_size + hidden * 2]
-    model.w1 = [w1_flat[i * hidden:(i + 1) * hidden] for i in range(2)]
-    model.w2 = [w2_flat[i * 2:(i + 1) * 2] for i in range(hidden)]
-    model.b1 = list(packed["biases"][:hidden])
-    model.b2 = list(packed["biases"][hidden:hidden + 2])
-    return model
+def compressed_size_bytes(weights):
+    """Bytes if every matrix weight is int8 and biases stay float32."""
+    total = 0
+    for name, value in weights.items():
+        if value and isinstance(value[0], list):
+            total += sum(len(row) for row in value) * 1 + 8  # int8 + scale
+        else:
+            total += len(value) * 4
+    return total
 
 
-def compression_ratio(student):
-    packed = compress_model(student)
-    if not packed["compressed_bytes"]:
-        return 0.0
-    return packed["original_bytes"] / packed["compressed_bytes"]
+def float_size_bytes(weights):
+    total = 0
+    for value in weights.values():
+        if value and isinstance(value[0], list):
+            total += sum(len(row) for row in value) * 4
+        else:
+            total += len(value) * 4
+    return total
+
+
+class RollbackSnapshot:
+    """Exact pre-compression state; rollback restores and hash-verifies."""
+
+    def __init__(self, weights):
+        self._weights = copy.deepcopy(weights)
+        self.hash = weights_hash(self._weights)
+
+    def rollback(self, model):
+        model.set_weights(copy.deepcopy(self._weights))
+        restored = weights_hash(model.weights())
+        if restored != self.hash:
+            raise ValueError("rollback hash mismatch: state not restored exactly")
+        return restored

@@ -1,75 +1,72 @@
-"""Smaller student model trained from teacher soft labels."""
-import copy
+"""Student model: a much smaller MLP trained on teacher soft labels.
+
+Distillation loss is cross-entropy against the teacher's temperature-
+softened probabilities (plus a small hard-label term), scaled by T^2
+as in Hinton et al. Deterministic full-batch gradient descent.
+"""
 import math
-import random
 
+from teacher import TeacherModel, softmax
 
-class Student:
-    def __init__(self, hidden=2, seed=2):
-        self.hidden = hidden
-        rng = random.Random(seed)
-        self.w1 = [[rng.uniform(-0.5, 0.5) for _ in range(hidden)] for _ in range(2)]
-        self.b1 = [0.0] * hidden
-        self.w2 = [[rng.uniform(-0.5, 0.5) for _ in range(2)] for _ in range(hidden)]
-        self.b2 = [0.0, 0.0]
+CONFIG = {"title": "Distillation Student Ladder L27", "hidden_dim": 4, "seed": 2702,
+          "temperature": 2.0, "alpha_soft": 0.9,
+          "labels": ["teacher", "student", "retention", "no-leakage", "compression", "rollback", "test"]}
 
-    def forward(self, x):
-        h = [math.tanh(x[0] * self.w1[0][j] + x[1] * self.w1[1][j] + self.b1[j]) for j in range(self.hidden)]
-        return [sum(h[j] * self.w2[j][k] for j in range(self.hidden)) + self.b2[k] for k in range(2)]
+class StudentModel(TeacherModel):
+    """Same shape as the teacher, a fraction of the parameters."""
 
-    def predict(self, x):
-        logits = self.forward(x)
-        return 0 if logits[0] >= logits[1] else 1
+    def __init__(self, input_dim=12, hidden_dim=4, num_classes=4, seed=2702):
+        super().__init__(input_dim, hidden_dim, num_classes, seed)
 
-    def _step(self, x, target, lr):
-        h = [math.tanh(x[0] * self.w1[0][j] + x[1] * self.w1[1][j] + self.b1[j]) for j in range(self.hidden)]
-        logits = [sum(h[j] * self.w2[j][k] for j in range(self.hidden)) + self.b2[k] for k in range(2)]
-        m = max(logits)
-        exps = [math.exp(z - m) for z in logits]
-        total = sum(exps)
-        probs = [e / total for e in exps]
-        grad = [probs[0] - target[0], probs[1] - target[1]]
-        for j in range(self.hidden):
-            for k in range(2):
-                self.w2[j][k] -= lr * grad[k] * h[j]
-            dh = sum(grad[k] * self.w2[j][k] for k in range(2)) * (1 - h[j] * h[j])
-            self.w1[0][j] -= lr * dh * x[0]
-            self.w1[1][j] -= lr * dh * x[1]
-            self.b1[j] -= lr * dh
-        for k in range(2):
-            self.b2[k] -= lr * grad[k]
+    def train_distill(self, xs, hard_labels, soft_labels, temperature=2.0,
+                      alpha_soft=0.9, epochs=180, lr=0.5):
+        """Train on train-split inputs only. Held-out data never enters here.
 
-    def train(self, data, epochs=80, lr=0.1):
-        for _ in range(epochs):
-            for x, y in data:
-                self._step(x, [1 if y == 0 else 0, 1 if y == 1 else 0], lr)
-
-    def train_distilled(self, data, teacher, epochs=80, lr=0.1, temperature=2.0, alpha=0.7):
-        for _ in range(epochs):
-            for x, y in data:
-                soft = teacher.soft_labels(x, temperature=temperature)
-                target = [
-                    alpha * soft[0] + (1 - alpha) * (1 if y == 0 else 0),
-                    alpha * soft[1] + (1 - alpha) * (1 if y == 1 else 0),
-                ]
-                self._step(x, target, lr)
-
-    def snapshot(self):
-        return {
-            "w1": copy.deepcopy(self.w1),
-            "b1": copy.deepcopy(self.b1),
-            "w2": copy.deepcopy(self.w2),
-            "b2": copy.deepcopy(self.b2),
-        }
-
-    def restore(self, snap):
-        self.w1 = copy.deepcopy(snap["w1"])
-        self.b1 = copy.deepcopy(snap["b1"])
-        self.w2 = copy.deepcopy(snap["w2"])
-        self.b2 = copy.deepcopy(snap["b2"])
-
-    def size_bytes(self):
-        return (2 * self.hidden + self.hidden + self.hidden * 2 + 2) * 8
-
-    def parameter_count(self):
-        return 2 * self.hidden + self.hidden + self.hidden * 2 + 2
+        Returns the final mean distillation loss.
+        """
+        n = len(xs)
+        loss = None
+        for _epoch in range(epochs):
+            gw1 = [[0.0] * self.hidden_dim for _ in range(self.input_dim)]
+            gb1 = [0.0] * self.hidden_dim
+            gw2 = [[0.0] * self.num_classes for _ in range(self.hidden_dim)]
+            gb2 = [0.0] * self.num_classes
+            total_loss = 0.0
+            for x, y, soft in zip(xs, hard_labels, soft_labels):
+                h = self.hidden(x)
+                logits = [sum(h[j] * self.w2[j][c] for j in range(self.hidden_dim))
+                          + self.b2[c] for c in range(self.num_classes)]
+                p_soft = softmax(logits, temperature)
+                p_hard = softmax(logits, 1.0)
+                total_loss += -sum(soft[c] * math.log(max(p_soft[c], 1e-12))
+                                   for c in range(self.num_classes))
+                # d loss / d logits: alpha * T * (p_soft - soft)
+                #                    + (1 - alpha) * (p_hard - onehot)
+                dlogits = []
+                for c in range(self.num_classes):
+                    grad = alpha_soft * temperature * (p_soft[c] - soft[c])
+                    grad += (1.0 - alpha_soft) * (p_hard[c] - (1.0 if c == y else 0.0))
+                    dlogits.append(grad / n)
+                dh = [0.0] * self.hidden_dim
+                for j in range(self.hidden_dim):
+                    for c in range(self.num_classes):
+                        gw2[j][c] += h[j] * dlogits[c]
+                        dh[j] += dlogits[c] * self.w2[j][c]
+                for c in range(self.num_classes):
+                    gb2[c] += dlogits[c]
+                for j in range(self.hidden_dim):
+                    dz = dh[j] * (1.0 - h[j] * h[j])
+                    gb1[j] += dz
+                    for i in range(self.input_dim):
+                        gw1[i][j] += x[i] * dz
+            for i in range(self.input_dim):
+                for j in range(self.hidden_dim):
+                    self.w1[i][j] -= lr * gw1[i][j]
+            for j in range(self.hidden_dim):
+                self.b1[j] -= lr * gb1[j]
+                for c in range(self.num_classes):
+                    self.w2[j][c] -= lr * gw2[j][c]
+            for c in range(self.num_classes):
+                self.b2[c] -= lr * gb2[c]
+            loss = total_loss / n
+        return loss

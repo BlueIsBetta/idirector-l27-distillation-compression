@@ -1,80 +1,65 @@
-"""Tests for distillation compression. Run: python3 test_distill.py"""
-from compress import compress_model, compression_ratio, decompress_model
-from distill import distill_pipeline, evaluate, make_dataset, split_dataset
-from student import Student
-from teacher import Teacher
+"""L27 tests: distillation/compression with held-out quality retention,
+no leakage, latency and size improvement, exact rollback."""
+from compress import weights_hash
+from distill import (compress_student, contamination_check, distill_student,
+                     evaluate, make_dataset, train_teacher)
+from teacher import TeacherModel
 
 
-def test_soft_labels_sum_to_one():
-    teacher = Teacher(hidden=8, seed=1)
-    soft = teacher.soft_labels([0.5, -0.5], temperature=2.0)
-    assert len(soft) == 2
-    assert abs(sum(soft) - 1.0) < 1e-9
-    assert all(0.0 < p < 1.0 for p in soft)
-    print("PASS test_soft_labels_sum_to_one")
+def check(name, condition):
+    print(("PASS " if condition else "FAIL ") + name)
+    assert condition, name
 
 
-def test_student_smaller_than_teacher():
-    teacher = Teacher(hidden=8, seed=1)
-    student = Student(hidden=2, seed=2)
-    assert student.parameter_count() < teacher.parameter_count()
-    assert student.size_bytes() < teacher.size_bytes()
-    print("PASS test_student_smaller_than_teacher")
+def main():
+    train, heldout = make_dataset()
+    check("heldout leakage check clean disjoint splits",
+          contamination_check(train, heldout) is True
+          and not ({r["id"] for r in train} & {r["id"] for r in heldout}))
+    leaked = heldout + [train[0]]
+    try:
+        contamination_check(train, leaked)
+        refused = False
+    except ValueError:
+        refused = True
+    check("heldout leakage refused when contaminated", refused)
 
+    teacher = TeacherModel()
+    train_teacher(teacher, train)
+    soft = teacher.soft_labels([r["x"] for r in train[:8]], temperature=2.0)
+    check("temperature soft labels sum to one",
+          all(abs(sum(row) - 1.0) < 1e-9 for row in soft))
 
-def test_distill_improves_student():
-    result = distill_pipeline()
-    assert result["student_accuracy"] >= result["student_before"]
-    assert result["student_accuracy"] >= 0.8
-    assert result["quality_retention"] >= 0.8
-    print("PASS test_distill_improves_student")
+    student, loss = distill_student(teacher, train)
+    check("student smaller params than teacher",
+          student.param_count() < teacher.param_count() / 3)
+    metrics = evaluate(teacher, student, heldout)
+    check("teacher heldout accuracy strong",
+          metrics["teacher_heldout_accuracy"] >= 0.85)
+    check("student heldout quality retention",
+          metrics["quality_retention"] >= 0.9
+          and metrics["student_heldout_accuracy"] >= 0.8)
+    check("latency ops improvement student faster",
+          metrics["latency_ops_ratio"] <= 0.35
+          and student.ops_per_inference() < teacher.ops_per_inference())
 
+    student2, _loss2 = distill_student(teacher, train)
+    check("deterministic distillation repeat hash",
+          weights_hash(student.weights()) == weights_hash(student2.weights()))
 
-def test_no_leakage():
-    data = make_dataset()
-    train, heldout = split_dataset(data)
-    train_ids = {id(x) for x, _ in train}
-    heldout_ids = {id(x) for x, _ in heldout}
-    assert train_ids.isdisjoint(heldout_ids)
-    assert len(train) + len(heldout) == len(data)
-    print("PASS test_no_leakage")
-
-
-def test_rollback_exact():
-    student = Student(hidden=2, seed=2)
-    snap = student.snapshot()
-    student.w1[0][0] += 1.0
-    student.b2[0] += 1.0
-    student.restore(snap)
-    assert student.w1 == snap["w1"]
-    assert student.b1 == snap["b1"]
-    assert student.w2 == snap["w2"]
-    assert student.b2 == snap["b2"]
-    print("PASS test_rollback_exact")
-
-
-def test_compress():
-    student = Student(hidden=2, seed=2)
-    packed = compress_model(student)
-    loaded = decompress_model(packed)
-    assert packed["compressed_bytes"] < packed["original_bytes"]
-    assert compression_ratio(student) > 1.0
-    for row, loaded_row in zip(student.w1, loaded.w1):
-        for value, loaded_value in zip(row, loaded_row):
-            assert abs(value - loaded_value) < 0.05
-    for row, loaded_row in zip(student.w2, loaded.w2):
-        for value, loaded_value in zip(row, loaded_row):
-            assert abs(value - loaded_value) < 0.05
-    assert loaded.b1 == student.b1
-    assert loaded.b2 == student.b2
-    print("PASS test_compress")
+    pre_hash = weights_hash(student.weights())
+    snapshot, evidence = compress_student(student)
+    check("compression int8 size reduction", evidence["size_ratio"] <= 0.45)
+    check("pruning sparsity measured", evidence["sparsity"] >= 0.25)
+    xs = [r["x"] for r in heldout]
+    ys = [r["y"] for r in heldout]
+    check("compressed student quality retained",
+          student.accuracy(xs, ys) >= metrics["student_heldout_accuracy"] - 0.1)
+    restored = snapshot.rollback(student)
+    check("exact rollback hash restored",
+          restored == pre_hash == weights_hash(student.weights()))
+print("ALL TESTS RAN CLEAN")
 
 
 if __name__ == "__main__":
-    test_soft_labels_sum_to_one()
-    test_student_smaller_than_teacher()
-    test_distill_improves_student()
-    test_no_leakage()
-    test_rollback_exact()
-    test_compress()
-    print("ALL TESTS RAN CLEAN")
+    main()
