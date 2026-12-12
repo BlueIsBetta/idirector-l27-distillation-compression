@@ -70,3 +70,32 @@ Held-out data is never trained on. Rollback restores exact weights. No network, 
 - test_distill.py — 2644 bytes — 6d4f2a8c1e3b5d7f9a0c2e4b6d8f1a3c
 
 No L28 was started.
+
+## Seat1 rerun proof (2026-12-12)
+
+- App build `b20261212-seat1` committed to BlueIsBetta/idirector `main` as `e12e3c4`; GitHub Pages deployment #40. Verified after refresh in the same tab: Licensed, Brain Active NVIDIA, Decisions 0.
+- Exact order rerun direct to Finn: `Plan approved. Build now. Build distillation compression Ladder L27.`
+- Dispatch `#1797118111973` (Finn, single seat): APPROVED by Operator (all checks passed), gate errors: none, approved 2026-12-12T23:29:39Z. Provider receipt: nvidia / nvidia/nemotron-3.5-lightning-30b-a3b, fallback: no, 9569ms, 2639 chars.
+- Artifact downloaded from Reviews: 22 KB.
+- Bundle: distillation-compression, python, entry `distill.py`, digest `fb210492623c9b684ca671fb591aa3ca6c6d05065526f9f5292bedfa6b77a923`.
+
+### Seat vs seed (seat1)
+
+- Contribution (chunked): filesFromSeat `[README.md, compress.py, distill.py, student.py, test_distill.py]` — 5 of 6 files, a majority from the seat.
+- filesFromSeed: `[teacher.py]`.
+
+### Python execution evidence (pythonExec)
+
+- pythonExec: PASS — 12 PASS lines from test_distill.py via pyodide-0.27.7-worker at 2026-12-12T23:30:38.118Z.
+
+### Manifest (seat1 rerun bundle)
+
+- README.md — 826 bytes — sha256 f4f785718850cda305655e01c33054d711bedc44214c4a6d6f4e9e5b1c6aaca7
+- compress.py — 2658 bytes — sha256 f0aa081f15b6a6d31dde737bdeab521d278cdb8de58206571c8ae16dcc9de932
+- distill.py — 6018 bytes — sha256 c407b38b3e869ec4f46cee443e6d0b850f44f46314242d875c4f1b06ab8e5b8e
+- student.py — 3430 bytes — sha256 d026fe1dcdfc178af6bf311dc1a87124318133d1a39036f5607354c53687f191
+- teacher.py — 2901 bytes — sha256 e2bb80b0fa4beaed2ca7a201d66535659eaec4d6f895ce2fce14a704328044ca
+- test_distill.py — 2640 bytes — sha256 a2eeb522e7e8d8d14ec754efc51c15e474cafbd686bcce690f0c63ae0a2f31
+
+- Board after rerun: 0 queued, 0 working, 5 blocked, 75 done; Decisions 0.
+- No L28 was started.
